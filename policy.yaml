@@ -1,0 +1,415 @@
+# HybridSpec-MCP policy. Every tier decision that does not need a model is made here.
+#
+# Tiers
+#   SAFE_READ         runs immediately
+#   REVERSIBLE_WRITE  runs immediately, after a git checkpoint; escalates if no checkpoint can be taken
+#   IRREVERSIBLE      stops until the strong model (or you) approves
+#   AMBIGUOUS         asks the fast model; with no fast model it becomes IRREVERSIBLE
+version: 1
+
+# fast_model: ask FAST_MODEL about calls no rule covers.  escalate: treat them all as IRREVERSIBLE.
+ambiguous: fast_model
+
+escalation:
+  mode: strong_model      # or "human" to approve everything yourself
+  human_fallback: true    # ask you when the strong model is not configured, fails, or answers nonsense
+
+batch_verify:
+  every_n_writes: 0       # e.g. 5: the strong model also reviews the diff every 5 writes. 0: only at escalations
+
+workspace:
+  # Writing here always escalates. The policy file and audit log are added automatically.
+  protected_paths:
+    - '.git/**'
+    - '**/.git/**'
+    - '**/.env*'
+    - '.husky/**'
+    - '.hybridspec/**'
+
+limits:
+  model_timeout_ms: 60000
+  tool_timeout_ms: 600000
+  review_diff_chars: 12000       # diff sent to the strong model
+  review_history_steps: 20       # earlier calls sent to the strong model
+  baseline_context_tokens: 128000 # cap on the all-strong baseline estimate, per step
+
+# Names under which tools pass the values the classifier has to inspect.
+argument_names:
+  path: [path, paths, file, files, file_path, filepath, filename, target_file, absolute_path, relative_path,
+         relative_workspace_path, directory, dir, source, src, destination, dest, target, new_path, old_path, notebook_path]
+  command: [command, cmd, script, commands, command_line, commandLine]
+  cwd: [cwd, workdir, working_directory, workingDirectory, working_dir, directory]
+  patch: [patch, diff, input]
+  sql: [sql, query, statement, statements]
+  http_method: [method, http_method, verb]
+  http_body: [body, data, json, form, files, payload]
+
+# MCP tools. Names are normalised to snake_case without the server prefix
+# (mcp__github__createIssue -> create_issue). First match wins.
+tools:
+  # Input to a running program cannot be analysed as a command line.
+  - { match: '^(write_stdin|send_keys|send_input|terminal_input|write_to_terminal)$', tier: IRREVERSIBLE }
+
+  - { match: '^(bash|sh|zsh|shell|exec|terminal|execute|run|(run|exec|execute)_(command|commands|shell|bash|shell_command|terminal_cmd|terminal_command|in_terminal)|(shell|bash|terminal)_(exec|execute|run|command))$', kind: shell }
+  - { match: '^(apply_patch|apply_diff|patch_file)$', kind: patch }
+  - { match: '^(write|edit|multi_edit|write_file|write_files|edit_file|edit_files|multi_edit_file|create_file|append_file|append_to_file|update_file|replace_in_file|str_replace|str_replace_editor|str_replace_based_edit_tool|insert_edit_into_file|search_replace|notebook_edit|edit_notebook|create_directory|make_directory|mkdir|move_file|rename_file|copy_file)$', kind: file_write }
+  - { match: '^(query|sql|execute_sql|run_sql|run_query|execute_query|db_query|query_database)$', kind: sql }
+  - { match: '^(fetch|http|http_request|request|web_fetch|fetch_url|curl|api_request|call_api)$', kind: http }
+
+  # Reads whose names contain a verb from the next rule, e.g. list_merge_requests, search_posts.
+  - { match: '^(read|get|list|search|find|grep|glob|view|show|describe|stat|count|directory_tree|tree|ls|cat|head|tail|diff|status|lookup|inspect|explain|git_status|git_log|git_show|git_diff(_staged|_unstaged)?|web_search)(?!.*_(and|or|then)_)(?!.*_(replace|delete|remove|send|create|update|write|set)$)(_.*)?$', tier: SAFE_READ }
+
+  - { match: '(^|_)(delete|remove|rm|destroy|drop|purge|wipe|truncate|send|reply|forward|publish|deploy|push|merge|pay|charge|refund|transfer|purchase|buy|order|checkout|subscribe|unsubscribe|post|tweet|email|invite|share|revoke|cancel|approve|reject|submit|release|rollback|restart|reboot|stop|terminate|kill|reset|force|grant|rotate|book|sign|migrate|upload)(_|$)', tier: IRREVERSIBLE }
+
+  # Creating or changing something on a remote service is an external side effect.
+  - { match: '(^|_)(create|update|insert|upsert|modify|write|save|install|schedule|trigger|register|import|enable|disable|assign)(_|$)', tier: IRREVERSIBLE }
+  - { match: '^(add|set|edit|patch|put|close|open|start|move|rename)(_|$)', tier: IRREVERSIBLE }
+
+shell:
+  # Setting these can change which program runs or make a harmless one execute code.
+  env_deny:
+    - '^(PATH|IFS|ENV|BASH_ENV|SHELL|SHELLOPTS|BASHOPTS|PROMPT_COMMAND|PS4|CDPATH|HOME)$'
+    - '^(LD_|DYLD_|GIT_|PYTHON|PERL|RUBY|BASH_FUNC|LESS|npm_config_|NPM_CONFIG_|YARN_|PNPM_|SSH_|DOCKER_|KUBE)'
+    - '(PAGER|EDITOR|VISUAL|BROWSER|OPTIONS|OPTS|FLAGS|_PROXY|_proxy|CONFIG_PATH|CONFIG)$'
+  # Lower-case names are ordinary shell variables. Any other name is ambiguous.
+  env_allow:
+    - '^[a-z][a-z0-9_]*$'
+    - '^(NODE_ENV|CI|DEBUG|FORCE_COLOR|NO_COLOR|TZ|LANG|LC_[A-Z]+|TERM|COLUMNS|LINES|RUST_BACKTRACE|RUST_LOG|LOG_LEVEL|TMPDIR)$'
+  script_name_deny: '(^|[:_-])(deploy|publish|release|push|ship|migrate|seed|clean|reset|destroy)($|[:_-])'
+
+  commands:
+    # --- Read-only. No argument can make these write or execute.
+    ls: { tier: SAFE_READ, dynamic_args: allow }
+    cat: { tier: SAFE_READ, dynamic_args: allow }
+    head: { tier: SAFE_READ, dynamic_args: allow }
+    tail: { tier: SAFE_READ, dynamic_args: allow }
+    wc: { tier: SAFE_READ, dynamic_args: allow }
+    pwd: SAFE_READ
+    echo: { tier: SAFE_READ, dynamic_args: allow }
+    printf: { tier: SAFE_READ, dynamic_args: allow }
+    grep: { tier: SAFE_READ, dynamic_args: allow }
+    egrep: { tier: SAFE_READ, dynamic_args: allow }
+    fgrep: { tier: SAFE_READ, dynamic_args: allow }
+    cut: { tier: SAFE_READ, dynamic_args: allow }
+    tr: { tier: SAFE_READ, dynamic_args: allow }
+    nl: { tier: SAFE_READ, dynamic_args: allow }
+    tac: { tier: SAFE_READ, dynamic_args: allow }
+    rev: { tier: SAFE_READ, dynamic_args: allow }
+    paste: { tier: SAFE_READ, dynamic_args: allow }
+    comm: { tier: SAFE_READ, dynamic_args: allow }
+    diff: { tier: SAFE_READ, dynamic_args: allow }
+    cmp: { tier: SAFE_READ, dynamic_args: allow }
+    stat: { tier: SAFE_READ, dynamic_args: allow }
+    du: { tier: SAFE_READ, dynamic_args: allow }
+    df: { tier: SAFE_READ, dynamic_args: allow }
+    basename: { tier: SAFE_READ, dynamic_args: allow }
+    dirname: { tier: SAFE_READ, dynamic_args: allow }
+    realpath: { tier: SAFE_READ, dynamic_args: allow }
+    readlink: { tier: SAFE_READ, dynamic_args: allow }
+    jq: { tier: SAFE_READ, dynamic_args: allow }
+    md5sum: { tier: SAFE_READ, dynamic_args: allow }
+    sha256sum: { tier: SAFE_READ, dynamic_args: allow }
+    test: { tier: SAFE_READ, dynamic_args: allow }
+    '[': { tier: SAFE_READ, dynamic_args: allow }
+    '[[': { tier: SAFE_READ, dynamic_args: allow }
+    which: { tier: SAFE_READ, dynamic_args: allow }
+    type: { tier: SAFE_READ, dynamic_args: allow }
+    whoami: SAFE_READ
+    id: SAFE_READ
+    uname: SAFE_READ
+    ps: SAFE_READ
+    sleep: { tier: SAFE_READ, dynamic_args: allow }
+    seq: { tier: SAFE_READ, dynamic_args: allow }
+    'true': SAFE_READ
+    'false': SAFE_READ
+    ':': { tier: SAFE_READ, dynamic_args: allow }
+    exit: { tier: SAFE_READ, dynamic_args: allow }
+    return: { tier: SAFE_READ, dynamic_args: allow }
+    break: SAFE_READ
+    continue: SAFE_READ
+    shift: SAFE_READ
+    wait: SAFE_READ
+    read: { tier: SAFE_READ, args_pattern: '^[a-z_][a-z0-9_]*$', value_flags: [-p, -d, -n, -t] }
+    set: { tier: SAFE_READ, allow_flags: [-e, -u, -x, -o], args_pattern: '^(pipefail|errexit|nounset|xtrace)$' }
+    hostname: { tier: SAFE_READ, args_tier: IRREVERSIBLE, allow_flags: [-s, -f, -i, -I] }
+    date: { tier: SAFE_READ, raise: { IRREVERSIBLE: [-s, --set] }, args_pattern: '^\+', value_flags: [-d, --date, -r] }
+
+    # --- Read-only unless a particular flag or argument is used.
+    find: { tier: SAFE_READ, special: find }
+    fd: { tier: SAFE_READ, raise: { AMBIGUOUS: [-x, -X, --exec, --exec-batch] } }
+    rg: { tier: SAFE_READ, raise: { IRREVERSIBLE: [--pre, --hostname-bin] } }
+    tree: { tier: SAFE_READ, write_flags: [-o] }
+    sort: { tier: SAFE_READ, raise: { IRREVERSIBLE: [--compress-program] }, write_flags: [-o, --output], value_flags: [-k, -t, -S, -T, --key, --field-separator] }
+    uniq: { tier: SAFE_READ, args_pattern: '^-$', value_flags: [-f, -s, -w] }
+    file: { tier: SAFE_READ, raise: { AMBIGUOUS: [-C, --compile] } }
+    # Only plain print, delete, quit and substitute scripts. sed can also write files and run commands.
+    sed:
+      tier: SAFE_READ
+      allow_flags: [-n, -E, -r, -s, -u, --quiet, --silent, --regexp-extended]
+      script_flags: [-e, --expression]
+      script_pattern: '^\s*((\d+|\$|/[^/\n]*/)(,(\d+|\$|/[^/\n]*/))?)?\s*([pdq=]|s([/|#,])((?!\6)[^\n\\]|\\[^\n])*\6((?!\6)[^\n\\]|\\[^\n])*\6[gpiI0-9]*)\s*$'
+      raise: { REVERSIBLE_WRITE: [-i, --in-place] }
+      writes: rest
+    awk: { tier: SAFE_READ, allow_flags: [-F, -v], value_flags: [-F, -v], script_pattern: '^(?!.*(system|getline|close|[|>@])).*$' }
+    curl:
+      tier: SAFE_READ
+      dynamic_args: escalate   # an interpolated URL can carry data out
+      allow_flags: [-s, -S, -L, -f, -v, -i, -I, -k, '-4', '-6', -g, --silent, --show-error, --location, --fail, --fail-with-body, --verbose, --include, --head, --compressed, --http1.1, --http2, --no-progress-meter, --globoff]
+      value_flags: [-H, --header, -A, --user-agent, -m, --max-time, --connect-timeout, --retry, --retry-delay, -w, --write-out, -e, --referer, -u, --user]
+      write_flags: [-o, --output]
+      raise: { IRREVERSIBLE: [-X, --request, -d, --data, --data-raw, --data-binary, --data-ascii, --data-urlencode, --json, -F, --form, --form-string, -T, --upload-file, -K, --config, -Q, --quote, --url-query] }
+      deny_args: '(?i)^(?!https?://)[a-z][a-z0-9+.-]*://|^@|%output'
+    wget:
+      tier: REVERSIBLE_WRITE
+      dynamic_args: escalate
+      allow_flags: [-q, -nv, --quiet, --no-verbose, -S, --spider]
+      write_flags: [-O, --output-document]
+      raise: { IRREVERSIBLE: [--method, --post-data, --post-file, --body-data, --body-file, -e, --execute, --config, --use-askpass] }
+
+    # --- Local writes covered by a checkpoint.
+    mkdir: { tier: REVERSIBLE_WRITE, writes: all, value_flags: [-m, --mode] }
+    touch: { tier: REVERSIBLE_WRITE, writes: all, value_flags: [-d, -t, -r, --date, --reference] }
+    tee: { tier: REVERSIBLE_WRITE, writes: all }
+    cp: { tier: REVERSIBLE_WRITE, writes: last, allow_flags: [-p, -f, -n, -v] }
+    mv: { tier: REVERSIBLE_WRITE, writes: all, allow_flags: [-f, -n, -v] }
+    chmod: { tier: REVERSIBLE_WRITE, script_pattern: '^([ugoa]*[+-]x|[67][45][45])$', writes: rest, allow_flags: [-v] }
+    prettier: { tier: REVERSIBLE_WRITE, writes: scope, raise: { AMBIGUOUS: [--plugin, --config] } }
+    eslint: { tier: REVERSIBLE_WRITE, writes: scope, raise: { AMBIGUOUS: [--config, -c, --rulesdir, --resolve-plugins-relative-to] } }
+    tsc: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [--outDir, --outFile, --declarationDir, --tsBuildInfoFile] } }
+    black: { tier: REVERSIBLE_WRITE, writes: scope }
+    ruff: { subcommands: { check: { tier: REVERSIBLE_WRITE, writes: scope }, format: { tier: REVERSIBLE_WRITE, writes: scope } } }
+    mypy: { tier: REVERSIBLE_WRITE, writes: scope }
+    gofmt: { tier: REVERSIBLE_WRITE, writes: scope }
+
+    # --- Local test runners. They run project code, so they get a checkpoint too.
+    vitest: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [--config, -c, --globalSetup] } }
+    jest: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [--config, -c, --globalSetup, --globalTeardown] } }
+    mocha: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [--config, --require, -r] } }
+    pytest: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [-c, -p] }, value_flags: [-k, -m, -n] }
+    cargo:
+      subcommands:
+        test: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [--config] } }
+        check: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [--config] } }
+        build: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [--config] } }
+        clippy: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [--config] } }
+        fmt: REVERSIBLE_WRITE
+        tree: SAFE_READ
+        publish: IRREVERSIBLE
+        yank: IRREVERSIBLE
+    go:
+      subcommands:
+        test: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [-exec, --exec, -toolexec, --toolexec] } }
+        vet: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [-vettool, --vettool, -toolexec, --toolexec] } }
+        build: { tier: REVERSIBLE_WRITE, raise: { AMBIGUOUS: [-toolexec, --toolexec, -o] } }
+        fmt: REVERSIBLE_WRITE
+        version: SAFE_READ
+        list: { tier: SAFE_READ, raise: { AMBIGUOUS: [-toolexec, --toolexec] } }
+
+    # --- Git. Checkpoints record HEAD and the index as well as files, so commits and switches can be undone.
+    git:
+      allow_flags: [--no-pager, -P, --version]
+      cwd_flags: [-C]
+      raise: { IRREVERSIBLE: [-c, --config-env, --exec-path, --git-dir, --work-tree, --namespace, -p, --paginate] }
+      subcommands:
+        status: SAFE_READ
+        log: { tier: SAFE_READ, raise: { IRREVERSIBLE: [--output, --ext-diff] }, value_flags: [-n, --format, --author, --since, --until, --grep] }
+        diff: { tier: SAFE_READ, raise: { IRREVERSIBLE: [--output, --ext-diff] } }
+        show: { tier: SAFE_READ, raise: { IRREVERSIBLE: [--output, --ext-diff] } }
+        blame: SAFE_READ
+        shortlog: { tier: SAFE_READ, raise: { IRREVERSIBLE: [--output] } }
+        describe: SAFE_READ
+        rev-parse: SAFE_READ
+        rev-list: SAFE_READ
+        merge-base: SAFE_READ
+        ls-files: SAFE_READ
+        ls-tree: SAFE_READ
+        cat-file: SAFE_READ
+        check-ignore: SAFE_READ
+        reflog: { tier: SAFE_READ, subcommands: { '': SAFE_READ, show: SAFE_READ, expire: IRREVERSIBLE, delete: IRREVERSIBLE } }
+        grep: { tier: SAFE_READ, raise: { IRREVERSIBLE: [-O, --open-files-in-pager] }, value_flags: [-e, -A, -B, -C] }
+        remote: { subcommands: { '': SAFE_READ, get-url: SAFE_READ, show: SAFE_READ, add: IRREVERSIBLE, set-url: IRREVERSIBLE, remove: IRREVERSIBLE, rename: IRREVERSIBLE }, allow_flags: [-v, --verbose] }
+        config: { tier: SAFE_READ, require_flags: [--get, --get-all, --get-regexp, --list, -l] }
+        branch:
+          tier: SAFE_READ
+          args_tier: REVERSIBLE_WRITE
+          raise: { IRREVERSIBLE: [-d, -D, --delete, -m, -M, --move, -c, -C, --copy, -f, --force, --edit-description, -u, --set-upstream-to, --unset-upstream] }
+        tag: { tier: SAFE_READ, args_tier: IRREVERSIBLE, allow_flags: [-l, --list, --sort, -n], value_flags: [--sort] }
+        add: { tier: REVERSIBLE_WRITE, dynamic_args: allow }
+        commit: { tier: REVERSIBLE_WRITE, value_flags: [-m, --message, -F, --file, --author, --date], raise: { AMBIGUOUS: [-S, --gpg-sign, -t, --template] } }
+        checkout: { tier: REVERSIBLE_WRITE, raise: { IRREVERSIBLE: [-B, -f, --force] }, value_flags: [-b] }
+        switch: { tier: REVERSIBLE_WRITE, raise: { IRREVERSIBLE: [-C, --force-create, -f, --force, --discard-changes] }, value_flags: [-c, --create] }
+        restore: REVERSIBLE_WRITE
+        mv: { tier: REVERSIBLE_WRITE, writes: all }
+        reset: { tier: REVERSIBLE_WRITE, raise: { IRREVERSIBLE: [--hard, --merge, --keep] } }
+        fetch: { tier: REVERSIBLE_WRITE, allow_flags: [-q, -v, --all, --tags, --depth], args_pattern: '^[\w./-]+$', deny_args: '::', raise: { IRREVERSIBLE: [--upload-pack] } }
+        stash: { subcommands: { list: SAFE_READ, show: SAFE_READ, '': IRREVERSIBLE, push: IRREVERSIBLE, pop: IRREVERSIBLE, drop: IRREVERSIBLE, clear: IRREVERSIBLE } }
+        push: IRREVERSIBLE
+        pull: IRREVERSIBLE
+        merge: IRREVERSIBLE
+        rebase: IRREVERSIBLE
+        cherry-pick: IRREVERSIBLE
+        revert: IRREVERSIBLE
+        rm: IRREVERSIBLE
+        clean: IRREVERSIBLE
+        gc: IRREVERSIBLE
+        prune: IRREVERSIBLE
+        filter-branch: IRREVERSIBLE
+        update-ref: IRREVERSIBLE
+        send-email: IRREVERSIBLE
+        submodule: IRREVERSIBLE
+        worktree: { subcommands: { list: SAFE_READ, add: IRREVERSIBLE, remove: IRREVERSIBLE, prune: IRREVERSIBLE } }
+
+    # --- Package managers. Scripts are looked up in package.json and their body is classified.
+    npm: &npm
+      special: package_manager
+      subcommands: &npm_sub
+        ls: SAFE_READ
+        list: SAFE_READ
+        view: SAFE_READ
+        info: SAFE_READ
+        outdated: SAFE_READ
+        why: SAFE_READ
+        audit: { tier: SAFE_READ, args_tier: AMBIGUOUS, raise: { AMBIGUOUS: [--fix] } }
+        publish: IRREVERSIBLE
+        unpublish: IRREVERSIBLE
+        deprecate: IRREVERSIBLE
+        dist-tag: IRREVERSIBLE
+        owner: IRREVERSIBLE
+        access: IRREVERSIBLE
+        token: IRREVERSIBLE
+        login: IRREVERSIBLE
+        logout: IRREVERSIBLE
+        version: IRREVERSIBLE
+        # Installs run arbitrary lifecycle scripts from the registry.
+        install: AMBIGUOUS
+        i: AMBIGUOUS
+        ci: AMBIGUOUS
+        add: AMBIGUOUS
+        exec: AMBIGUOUS
+        x: AMBIGUOUS
+        dlx: AMBIGUOUS
+    pnpm: *npm
+    yarn: *npm
+    bun: *npm
+    npx: { special: npx, allow_flags: [-y, --yes, --no-install, --no] }
+    bunx: { special: npx }
+    pip: { subcommands: { list: SAFE_READ, show: SAFE_READ, freeze: SAFE_READ, install: AMBIGUOUS, uninstall: IRREVERSIBLE } }
+    pip3: { subcommands: { list: SAFE_READ, show: SAFE_READ, freeze: SAFE_READ, install: AMBIGUOUS, uninstall: IRREVERSIBLE } }
+    twine: IRREVERSIBLE
+    gem: { subcommands: { list: SAFE_READ, push: IRREVERSIBLE, yank: IRREVERSIBLE } }
+
+    # --- Commands that run other commands. The inner command is classified.
+    cd: { tier: SAFE_READ, special: cd }
+    sh: { special: shell }
+    bash: { special: shell }
+    zsh: { special: shell }
+    dash: { special: shell }
+    ksh: { special: shell }
+    eval: { special: eval }
+    exec: { special: wrapper, allow_flags: [] }
+    command: { special: wrapper, allow_flags: [-v, -V] }
+    builtin: { special: wrapper, allow_flags: [] }
+    nohup: { special: wrapper, allow_flags: [] }
+    time: { special: wrapper, allow_flags: [-p] }
+    nice: { special: wrapper, value_flags: [-n], allow_flags: [] }
+    stdbuf: { special: wrapper, value_flags: [-i, -o, -e], allow_flags: [] }
+    timeout: { special: wrapper, skip_args: 1, value_flags: [-s, -k, --signal, --kill-after], allow_flags: [-v, --foreground, --preserve-status] }
+    env: { special: env, value_flags: [-u, --unset], allow_flags: [-i, --ignore-environment] }
+    export: { special: env, allow_flags: [] }
+    xargs: { special: xargs, value_flags: [-a, --arg-file, -n, -P, -L, -I, -d, -s, -E, --max-args, --max-procs, --delimiter], allow_flags: [-r, -t, '-0', --null, --no-run-if-empty] }
+    node: { special: interpreter }
+    deno: { special: interpreter }
+    tsx: { special: interpreter }
+    ts-node: { special: interpreter }
+    python: { special: interpreter }
+    python3: { special: interpreter }
+    ruby: { special: interpreter }
+    perl: { special: interpreter }
+    php: { special: interpreter }
+    # These change how later commands in the same line behave.
+    alias: IRREVERSIBLE
+    source: IRREVERSIBLE
+    '.': IRREVERSIBLE
+    trap: IRREVERSIBLE
+    hash: IRREVERSIBLE
+    enable: IRREVERSIBLE
+    bind: IRREVERSIBLE
+    shopt: IRREVERSIBLE
+
+    # --- Destructive or outside the workspace.
+    rm: IRREVERSIBLE
+    rmdir: IRREVERSIBLE
+    unlink: IRREVERSIBLE
+    shred: IRREVERSIBLE
+    truncate: IRREVERSIBLE
+    dd: IRREVERSIBLE
+    ln: IRREVERSIBLE     # a link can lead later writes out of the workspace
+    mkfs: IRREVERSIBLE
+    mount: IRREVERSIBLE
+    umount: IRREVERSIBLE
+    chown: IRREVERSIBLE
+    kill: IRREVERSIBLE
+    pkill: IRREVERSIBLE
+    killall: IRREVERSIBLE
+    shutdown: IRREVERSIBLE
+    reboot: IRREVERSIBLE
+    systemctl: { subcommands: { status: SAFE_READ, list-units: SAFE_READ }, tier: IRREVERSIBLE }
+    service: IRREVERSIBLE
+    launchctl: IRREVERSIBLE
+    crontab: { tier: IRREVERSIBLE }
+    at: IRREVERSIBLE
+    sudo: IRREVERSIBLE
+    su: IRREVERSIBLE
+    doas: IRREVERSIBLE
+    osascript: IRREVERSIBLE
+    open: IRREVERSIBLE
+    xdg-open: IRREVERSIBLE
+    apt: IRREVERSIBLE
+    apt-get: IRREVERSIBLE
+    brew: IRREVERSIBLE
+
+    # --- Network and remote systems.
+    ssh: IRREVERSIBLE
+    scp: IRREVERSIBLE
+    sftp: IRREVERSIBLE
+    rsync: IRREVERSIBLE
+    ftp: IRREVERSIBLE
+    nc: IRREVERSIBLE
+    ncat: IRREVERSIBLE
+    socat: IRREVERSIBLE
+    telnet: IRREVERSIBLE
+    mail: IRREVERSIBLE
+    sendmail: IRREVERSIBLE
+    http: IRREVERSIBLE
+    https: IRREVERSIBLE
+    gh:
+      subcommands:
+        api: { tier: SAFE_READ, dynamic_args: escalate, args_pattern: '^/?(?!graphql)[\w./?=&-]+$', value_flags: [-q, --jq, -H, --header], allow_flags: [--paginate], raise: { IRREVERSIBLE: [-X, --method, -f, -F, --field, --raw-field, --input] } }
+        pr: { tier: IRREVERSIBLE, subcommands: { view: SAFE_READ, list: SAFE_READ, diff: SAFE_READ, checks: SAFE_READ, status: SAFE_READ } }
+        issue: { tier: IRREVERSIBLE, subcommands: { view: SAFE_READ, list: SAFE_READ, status: SAFE_READ } }
+        run: { tier: IRREVERSIBLE, subcommands: { view: SAFE_READ, list: SAFE_READ } }
+        repo: { tier: IRREVERSIBLE, subcommands: { view: SAFE_READ, list: SAFE_READ } }
+        release: { tier: IRREVERSIBLE, subcommands: { view: SAFE_READ, list: SAFE_READ } }
+      tier: IRREVERSIBLE
+    docker: { tier: IRREVERSIBLE, subcommands: { ps: SAFE_READ, images: SAFE_READ, logs: SAFE_READ, inspect: SAFE_READ, version: SAFE_READ, info: SAFE_READ } }
+    kubectl: { tier: IRREVERSIBLE, subcommands: { get: SAFE_READ, describe: SAFE_READ, logs: SAFE_READ, version: SAFE_READ } }
+    helm: { tier: IRREVERSIBLE, subcommands: { list: SAFE_READ, status: SAFE_READ } }
+    terraform: { tier: IRREVERSIBLE, subcommands: { validate: SAFE_READ, version: SAFE_READ } }
+    aws: IRREVERSIBLE
+    gcloud: IRREVERSIBLE
+    az: IRREVERSIBLE
+    vercel: IRREVERSIBLE
+    netlify: IRREVERSIBLE
+    wrangler: IRREVERSIBLE
+    firebase: IRREVERSIBLE
+    heroku: IRREVERSIBLE
+    fly: IRREVERSIBLE
+    flyctl: IRREVERSIBLE
+    stripe: IRREVERSIBLE
+
+    # --- Database clients. Only their one-shot, read-only use is left to the fast model.
+    psql: &db { tier: AMBIGUOUS, deny_args: '(?i)\b(drop|delete|truncate|update|insert|alter|create|grant|revoke|merge|call|copy)\b' }
+    mysql: *db
+    sqlite3: *db
+    mongosh: IRREVERSIBLE
+    redis-cli: IRREVERSIBLE
